@@ -98,11 +98,14 @@ function renderWorkers(workers) {
         <span class="worker-status-dot ${w.status}"></span>
         <div>
           <div class="worker-name">${w.name}</div>
-          <div class="worker-status-text">${w.status === 'idle' ? '空闲' : '计算中'}</div>
+          <div class="worker-status-text">
+            ${w.status === 'idle' ? '空闲' : '计算中'}
+            ${w.tasksCompleted ? ` · 已完成 ${w.tasksCompleted} 个分片` : ''}
+          </div>
         </div>
       </div>
-      <div style="font-size: 0.8em; color: #999;">
-        ${w.currentTask ? '任务进行中' : '待命'}
+      <div style="font-size: 0.8em; color: #999; text-align: right;">
+        ${w.currentTask ? '运行中' : '待命'}
       </div>
     </div>
   `).join('');
@@ -479,7 +482,7 @@ function updateChart(progress) {
         }
       };
     } else {
-      const categories = subtasks.map(s => `分片 ${s.startNum}-${s.endNum}`);
+      const categories = subtasks.map((s, i) => `分片${i + 1}`);
       const nodeData = subtasks.map(s => s.stats?.nodesExplored || 0);
       const pruneData = subtasks.map(s => s.stats?.prunedBranches || 0);
       const solutionData = subtasks.map(s => s.stats?.solutionsFound || 0);
@@ -535,6 +538,107 @@ function updateChart(progress) {
             type: 'bar',
             data: solutionData,
             itemStyle: { color: '#27ae60' }
+          }
+        ]
+      };
+    }
+  } else if (currentTab === 'load') {
+    const workerLoad = progress?.workerLoad || {};
+    const workerIds = Object.keys(workerLoad);
+    
+    if (workerIds.length === 0) {
+      option = {
+        title: {
+          text: '节点负载均衡',
+          left: 'center',
+          textStyle: { fontSize: 14, color: '#2c3e50' }
+        },
+        graphic: {
+          type: 'text',
+          left: 'center',
+          top: 'middle',
+          style: {
+            text: '暂无数据',
+            fontSize: 16,
+            fill: '#999'
+          }
+        }
+      };
+    } else {
+      const names = workerIds.map(id => workerLoad[id].name || id.slice(0, 8));
+      const completedData = workerIds.map(id => workerLoad[id].completed || 0);
+      const runningData = workerIds.map(id => workerLoad[id].running || 0);
+      const nodeData = workerIds.map(id => workerLoad[id].nodes || 0);
+      
+      const totalCompleted = completedData.reduce((a, b) => a + b, 0);
+      const avgCompleted = totalCompleted / workerIds.length;
+      const variance = workerIds.length > 1
+        ? Math.sqrt(completedData.reduce((sum, val) => sum + Math.pow(val - avgCompleted, 2), 0) / workerIds.length)
+        : 0;
+      const loadBalance = totalCompleted > 0 
+        ? ((1 - variance / avgCompleted) * 100).toFixed(1) 
+        : '0.0';
+      
+      option = {
+        title: {
+          text: `节点负载均衡 (均衡度: ${loadBalance}%)`,
+          left: 'center',
+          textStyle: { fontSize: 14, color: '#2c3e50' }
+        },
+        tooltip: {
+          trigger: 'axis',
+          axisPointer: { type: 'shadow' }
+        },
+        legend: {
+          data: ['已完成分片', '运行中分片', '探索节点'],
+          bottom: 0
+        },
+        grid: {
+          left: '3%',
+          right: '4%',
+          bottom: '15%',
+          top: '15%',
+          containLabel: true
+        },
+        xAxis: {
+          type: 'category',
+          data: names
+        },
+        yAxis: [
+          {
+            type: 'value',
+            name: '分片数',
+            position: 'left'
+          },
+          {
+            type: 'value',
+            name: '节点数',
+            position: 'right'
+          }
+        ],
+        series: [
+          {
+            name: '已完成分片',
+            type: 'bar',
+            data: completedData,
+            itemStyle: { color: '#27ae60' },
+            yAxisIndex: 0
+          },
+          {
+            name: '运行中分片',
+            type: 'bar',
+            data: runningData,
+            itemStyle: { color: '#f39c12' },
+            yAxisIndex: 0
+          },
+          {
+            name: '探索节点',
+            type: 'line',
+            data: nodeData,
+            itemStyle: { color: '#667eea' },
+            lineStyle: { width: 3 },
+            yAxisIndex: 1,
+            smooth: true
           }
         ]
       };

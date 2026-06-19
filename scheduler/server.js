@@ -8,18 +8,24 @@ const path = require('path');
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: '*' }
+  cors: { origin: '*' },
+  pingInterval: 5000,
+  pingTimeout: 10000
 });
 
 app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, '../frontend')));
 
+const SHARD_MULTIPLIER = 6;
+const TASK_TIMEOUT_MS = 15000;
+const HEARTBEAT_INTERVAL = 3000;
+
 const workers = new Map();
 const tasks = new Map();
 const taskSubtasks = new Map();
 
-function splitTask(equation, base, numWorkers) {
+function splitTask(equation, base, numShards) {
   const parts = equation.split('=');
   const leftSide = parts[0].trim();
   const rightSide = parts[1].trim();
@@ -32,44 +38,52 @@ function splitTask(equation, base, numWorkers) {
     }
   }
   
-  const numLetters = letters.size;
   const firstLetters = new Set();
   for (const word of [...addends, rightSide]) {
     if (word.length > 0) firstLetters.add(word[0]);
   }
   
   const hasFirst = firstLetters.size > 0;
-  const effectiveBase = hasFirst ? base - 1 : base;
-  const numShards = Math.max(numWorkers, 1);
-  const shardSize = Math.ceil(effectiveBase / numShards);
+  const start = hasFirst ? 1 : 0;
+  const end = base - 1;
+  const totalRange = end - start + 1;
+  
+  numShards = Math.max(1, Math.min(numShards, totalRange));
+  const shardSize = Math.ceil(totalRange / numShards);
   
   const shards = [];
-  let current = hasFirst ? 1 : 0;
+  let current = start;
   
-  while (current < base) {
-    const end = Math.min(current + shardSize - 1, base - 1);
-    shards.push({ startNum: current, endNum: end });
-    current = end + 1;
+  while (current <= end) {
+    const shardEnd = Math.min(current + shardSize - 1, end);
+    shards.push({ startNum: current, endNum: shardEnd });
+    current = shardEnd + 1;
   }
   
   return shards;
 }
 
-function assignSubtasks(taskId) {
-  const task = tasks.get(taskId);
-  if (!task) return;
+function getPendingSubtask(taskId) {
+  const subtasks = taskSubtasks.get(taskId);
+  if (!subtasks) return null;
   
-  const subtasks = taskSubtasks.get(taskId) || [];
-  const pendingSubtasks = subtasks.filter(s => s.status === 'pending');
-  const idleWorkers = Array.from(workers.values()).filter(w => w.status === 'idle');
-  
-  while (pendingSubtasks.length > 0 && idleWorkers.length > 0) {
-    const subtask = pendingSubtasks.shift();
-    const worker = idleWorkers.shift();
+  const pending = subtasks.find(s => s.status === 'pending');
+  return pending || null;
+}
+
+function assignSubtaskToWorker(worker) {
+  for (const [taskId, task] of tasks) {
+    if (task.status !== 'running') continue;
+    
+    const subtask = getPendingSubtask(taskId);
+    if (!subtask) continue;
     
     subtask.status = 'running';
     subtask.workerId = worker.id;
+    subtask.workerName = worker.name;
     subtask.startTime = Date.now();
+    subtask.lastHeartbeat = Date.now();
+    
     worker.status = 'busy';
     worker.currentTask = taskId;
     worker.currentSubtask = subtask.id;
@@ -83,10 +97,66 @@ function assignSubtasks(taskId) {
       endNum: subtask.endNum
     });
     
-    console.log(`[Scheduler] 分配子任务 ${subtask.id} 给 Worker ${worker.name}`);
+    console.log(`[Scheduler] 分配子任务 ${subtask.id} (${subtask.startNum}-${subtask.endNum}) 给 Worker ${worker.name}`);
+    updateTaskProgress(taskId);
+    return true;
   }
   
-  updateTaskProgress(taskId);
+  return false;
+}
+
+function checkTimeoutSubtasks() {
+  const now = Date.now();
+  
+  for (const [taskId, task] of tasks) {
+    if (task.status !== 'running') continue;
+    
+    const subtasks = taskSubtasks.get(taskId);
+    if (!subtasks) continue;
+    
+    let hasTimeout = false;
+    
+    for (const subtask of subtasks) {
+      if (subtask.status === 'running' && subtask.lastHeartbeat) {
+        const elapsed = now - subtask.lastHeartbeat;
+        if (elapsed > TASK_TIMEOUT_MS) {
+          console.log(`[Scheduler] 子任务超时: ${subtask.id}, 耗时 ${elapsed}ms, 重新分配`);
+          
+          const worker = workers.get(subtask.workerId);
+          if (worker) {
+            worker.status = 'idle';
+            worker.currentTask = null;
+            worker.currentSubtask = null;
+          }
+          
+          subtask.status = 'pending';
+          subtask.workerId = null;
+          subtask.workerName = null;
+          subtask.startTime = null;
+          subtask.lastHeartbeat = null;
+          subtask.timeoutCount = (subtask.timeoutCount || 0) + 1;
+          
+          hasTimeout = true;
+        }
+      }
+    }
+    
+    if (hasTimeout) {
+      updateTaskProgress(taskId);
+      assignTasksToIdleWorkers();
+    }
+  }
+}
+
+function assignTasksToIdleWorkers() {
+  const idleWorkers = Array.from(workers.values()).filter(w => w.status === 'idle');
+  
+  for (const worker of idleWorkers) {
+    const assigned = assignSubtaskToWorker(worker);
+    if (!assigned) break;
+  }
+  
+  broadcastWorkerStatus();
 }
 
 function updateTaskProgress(taskId) {
@@ -97,11 +167,14 @@ function updateTaskProgress(taskId) {
   const totalSubtasks = subtasks.length;
   const completedSubtasks = subtasks.filter(s => s.status === 'completed').length;
   const runningSubtasks = subtasks.filter(s => s.status === 'running');
+  const pendingSubtasks = subtasks.filter(s => s.status === 'pending');
   
   let totalNodes = 0;
   let totalPruned = 0;
   let totalSolutions = 0;
   let totalElapsed = 0;
+  
+  const workerLoad = {};
   
   for (const s of subtasks) {
     if (s.stats) {
@@ -110,16 +183,32 @@ function updateTaskProgress(taskId) {
       totalSolutions += s.stats.solutionsFound || 0;
       totalElapsed += s.stats.elapsed || 0;
     }
+    
+    if (s.workerId && (s.status === 'running' || s.status === 'completed')) {
+      if (!workerLoad[s.workerId]) {
+        workerLoad[s.workerId] = { name: s.workerName, completed: 0, running: 0, nodes: 0 };
+      }
+      if (s.status === 'completed') {
+        workerLoad[s.workerId].completed++;
+      } else if (s.status === 'running') {
+        workerLoad[s.workerId].running++;
+      }
+      if (s.stats) {
+        workerLoad[s.workerId].nodes += s.stats.nodesExplored || 0;
+      }
+    }
   }
   
   task.progress = {
     totalSubtasks,
     completedSubtasks,
     runningSubtasks: runningSubtasks.length,
+    pendingSubtasks: pendingSubtasks.length,
     totalNodes,
     totalPruned,
     totalSolutions,
     totalElapsed,
+    workerLoad,
     subtasks: subtasks.map(s => ({
       id: s.id,
       status: s.status,
@@ -127,14 +216,15 @@ function updateTaskProgress(taskId) {
       workerName: s.workerName,
       startNum: s.startNum,
       endNum: s.endNum,
-      stats: s.stats
+      stats: s.stats,
+      timeoutCount: s.timeoutCount || 0
     }))
   };
   
   if (task.status === 'running' && completedSubtasks === totalSubtasks && totalSubtasks > 0) {
     task.status = 'completed';
     task.endTime = Date.now();
-    console.log(`[Scheduler] 任务完成: ${taskId}, 共找到 ${totalSolutions} 个解`);
+    console.log(`[Scheduler] 任务完成: ${taskId}, 共找到 ${totalSolutions} 个解, 总耗时 ${(task.endTime - task.startTime) / 1000}s`);
   }
   
   io.to('clients').emit('task:update', {
@@ -159,15 +249,16 @@ io.on('connection', (socket) => {
       status: 'idle',
       currentTask: null,
       currentSubtask: null,
-      connectedAt: Date.now()
+      connectedAt: Date.now(),
+      tasksCompleted: 0
     });
     
-    console.log(`[Scheduler] Worker 连接: ${workerName || workerId}`);
+    console.log(`[Scheduler] Worker 连接: ${workerName || workerId}, 共 ${workers.size} 个节点`);
     
-    socket.on('disconnect', () => {
+    socket.on('disconnect', (reason) => {
       const worker = workers.get(workerId);
       if (worker) {
-        console.log(`[Scheduler] Worker 断开: ${worker.name}`);
+        console.log(`[Scheduler] Worker 断开: ${worker.name}, 原因: ${reason}`);
         
         if (worker.currentTask) {
           const subtasks = taskSubtasks.get(worker.currentTask) || [];
@@ -176,14 +267,18 @@ io.on('connection', (socket) => {
               s.status = 'pending';
               s.workerId = null;
               s.workerName = null;
+              s.lastHeartbeat = null;
+              console.log(`[Scheduler] 子任务 ${s.id} 重新入队（节点断开）`);
               break;
             }
           }
-          assignSubtasks(worker.currentTask);
+          updateTaskProgress(worker.currentTask);
         }
         
         workers.delete(workerId);
         broadcastWorkerStatus();
+        
+        setTimeout(assignTasksToIdleWorkers, 100);
       }
     });
     
@@ -193,6 +288,7 @@ io.on('connection', (socket) => {
       const subtask = subtasks.find(s => s.id === subtaskId);
       
       if (subtask) {
+        subtask.lastHeartbeat = Date.now();
         subtask.stats = {
           nodesExplored,
           prunedBranches,
@@ -225,17 +321,25 @@ io.on('connection', (socket) => {
         worker.status = 'idle';
         worker.currentTask = null;
         worker.currentSubtask = null;
+        worker.tasksCompleted = (worker.tasksCompleted || 0) + 1;
       }
       
-      console.log(`[Scheduler] 子任务完成: ${subtaskId}, 找到 ${solutions.length} 个解`);
+      console.log(`[Scheduler] 子任务完成: ${subtaskId}, 找到 ${solutions.length} 个解, Worker: ${worker?.name}`);
       
       updateTaskProgress(taskId);
       broadcastWorkerStatus();
       
-      for (const [tid, t] of tasks) {
-        if (t.status === 'running') {
-          assignSubtasks(tid);
+      setImmediate(() => {
+        if (worker && worker.status === 'idle') {
+          assignSubtaskToWorker(worker);
         }
+      });
+    });
+    
+    socket.on('task:request', () => {
+      const worker = workers.get(workerId);
+      if (worker && worker.status === 'idle') {
+        assignSubtaskToWorker(worker);
       }
     });
     
@@ -265,19 +369,19 @@ io.on('connection', (socket) => {
     socket.on('pong:status', (data) => {
       const worker = workers.get(workerId);
       if (worker) {
-        worker.status = data.status;
-        worker.stats = data.stats;
+        worker.lastPong = Date.now();
+        if (data.stats) worker.stats = data.stats;
       }
     });
     
     broadcastWorkerStatus();
     
-    for (const [tid, t] of tasks) {
-      if (t.status === 'running') {
-        assignSubtasks(tid);
-        break;
+    setImmediate(() => {
+      const worker = workers.get(workerId);
+      if (worker) {
+        assignSubtaskToWorker(worker);
       }
-    }
+    });
   } else {
     socket.join('clients');
     console.log('[Scheduler] 前端客户端连接');
@@ -295,25 +399,27 @@ function broadcastWorkerStatus() {
     status: w.status,
     currentTask: w.currentTask,
     currentSubtask: w.currentSubtask,
-    connectedAt: w.connectedAt
+    connectedAt: w.connectedAt,
+    tasksCompleted: w.tasksCompleted || 0
   }));
   
   io.to('clients').emit('workers:update', workerList);
 }
 
 app.post('/api/tasks', (req, res) => {
-  const { equation, base = 10 } = req.body;
+  const { equation, base = 10, shards } = req.body;
   
   if (!equation || !equation.includes('=') || !equation.includes('+')) {
     return res.status(400).json({ error: '算式格式错误，应为 A+B=C 或 AB+CD=EF 形式' });
   }
   
   const taskId = uuidv4();
-  const numWorkers = workers.size;
+  const numWorkers = Math.max(workers.size, 1);
+  const numShards = shards || Math.max(numWorkers * SHARD_MULTIPLIER, 4);
   
-  const shards = splitTask(equation, base, Math.max(numWorkers, 2));
+  const shardList = splitTask(equation, base, numShards);
   
-  const subtasks = shards.map((shard, idx) => ({
+  const subtasks = shardList.map((shard, idx) => ({
     id: `${taskId}-shard-${idx}`,
     status: 'pending',
     startNum: shard.startNum,
@@ -321,7 +427,8 @@ app.post('/api/tasks', (req, res) => {
     workerId: null,
     workerName: null,
     stats: null,
-    solutions: []
+    solutions: [],
+    timeoutCount: 0
   }));
   
   const task = {
@@ -338,9 +445,13 @@ app.post('/api/tasks', (req, res) => {
   tasks.set(taskId, task);
   taskSubtasks.set(taskId, subtasks);
   
-  console.log(`[Scheduler] 创建任务: ${taskId}, 算式: ${equation}, ${subtasks.length} 个子任务`);
+  console.log(`[Scheduler] 创建任务: ${taskId}`);
+  console.log(`  算式: ${equation}`);
+  console.log(`  进制: ${base}`);
+  console.log(`  分片数: ${subtasks.length} (${numWorkers} 个 Worker)`);
+  console.log(`  分片策略: 首字母分片 × ${SHARD_MULTIPLIER}`);
   
-  assignSubtasks(taskId);
+  assignTasksToIdleWorkers();
   broadcastWorkerStatus();
   
   res.json({
@@ -349,6 +460,7 @@ app.post('/api/tasks', (req, res) => {
     equation,
     base,
     totalSubtasks: subtasks.length,
+    numWorkers,
     startTime: task.startTime
   });
 });
@@ -392,7 +504,8 @@ app.get('/api/workers', (req, res) => {
     status: w.status,
     currentTask: w.currentTask,
     currentSubtask: w.currentSubtask,
-    connectedAt: w.connectedAt
+    connectedAt: w.connectedAt,
+    tasksCompleted: w.tasksCompleted || 0
   }));
   
   res.json(workerList);
@@ -415,20 +528,66 @@ app.delete('/api/tasks/:taskId', (req, res) => {
       const worker = workers.get(s.workerId);
       if (worker && worker.socket) {
         worker.socket.emit('task:cancel', taskId);
+        worker.status = 'idle';
+        worker.currentTask = null;
+        worker.currentSubtask = null;
       }
     }
   }
   
+  broadcastWorkerStatus();
   res.json({ status: 'cancelled' });
+});
+
+app.get('/api/debug/load-balance', (req, res) => {
+  const result = {};
+  
+  for (const [taskId, task] of tasks) {
+    const subtasks = taskSubtasks.get(taskId) || [];
+    const workerStats = {};
+    
+    for (const s of subtasks) {
+      if (s.workerId) {
+        if (!workerStats[s.workerId]) {
+          workerStats[s.workerId] = {
+            name: s.workerName,
+            completed: 0,
+            running: 0,
+            totalNodes: 0
+          };
+        }
+        if (s.status === 'completed') {
+          workerStats[s.workerId].completed++;
+          workerStats[s.workerId].totalNodes += s.stats?.nodesExplored || 0;
+        } else if (s.status === 'running') {
+          workerStats[s.workerId].running++;
+          workerStats[s.workerId].totalNodes += s.stats?.nodesExplored || 0;
+        }
+      }
+    }
+    
+    result[taskId] = {
+      equation: task.equation,
+      status: task.status,
+      totalShards: subtasks.length,
+      workerStats
+    };
+  }
+  
+  res.json(result);
 });
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
   console.log(`[Scheduler] 服务器运行在端口 ${PORT}`);
   console.log(`[Scheduler] 前端页面: http://localhost:${PORT}`);
+  console.log(`[Scheduler] 分片倍数: ${SHARD_MULTIPLIER}x`);
+  console.log(`[Scheduler] 任务超时: ${TASK_TIMEOUT_MS / 1000}s`);
 });
 
 setInterval(broadcastWorkerStatus, 3000);
+
+setInterval(checkTimeoutSubtasks, HEARTBEAT_INTERVAL);
 
 setInterval(() => {
   for (const [wid, worker] of workers) {
@@ -436,4 +595,4 @@ setInterval(() => {
       worker.socket.emit('ping:status');
     }
   }
-}, 2000);
+}, 5000);
