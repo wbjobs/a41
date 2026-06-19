@@ -1,0 +1,16 @@
+{
+  "name": "cryptarithmetic-solver",
+  "version": "1.0.0",
+  "description": "分布式字母算式（虫食算）求解系统",
+  "private": true,
+  "workspaces": [
+    "scheduler",
+    "worker",
+    "frontend"
+  ],
+  "scripts": {
+    "scheduler": "node scheduler/server.js",
+    "worker": "node worker/worker.js",
+    "start-all": "start npm run scheduler && timeout /t 2 && start npm run worker"
+  }
+}

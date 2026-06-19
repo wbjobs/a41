@@ -1,0 +1,9 @@
+{
+  "name": "worker",
+  "version": "1.0.0",
+  "main": "worker.js",
+  "dependencies": {
+    "socket.io-client": "^4.7.2",
+    "uuid": "^9.0.0"
+  }
+}

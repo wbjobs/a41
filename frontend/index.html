@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>分布式虫食算求解系统</title>
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/socket.io@4.7.2/dist/socket.io.min.js"></script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>🔢 分布式虫食算求解系统</h1>
+      <p class="subtitle">Cryptarithmetic Puzzle Solver - Distributed Backtracking</p>
+    </header>
+
+    <div class="main-grid">
+      <div class="left-panel">
+        <section class="card input-section">
+          <h2>📝 算式输入</h2>
+          <div class="input-group">
+            <label for="equation">加法算式</label>
+            <input type="text" id="equation" placeholder="例如: SEND+MORE=MONEY" value="SEND+MORE=MONEY">
+            <small>格式: 加数1+加数2+...=和，每个字母代表一个数字</small>
+          </div>
+          <div class="input-group">
+            <label for="base">进制</label>
+            <select id="base">
+              <option value="10">十进制</option>
+              <option value="8">八进制</option>
+              <option value="16">十六进制</option>
+              <option value="2">二进制</option>
+            </select>
+          </div>
+          <button id="submitBtn" class="btn-primary">🚀 开始求解</button>
+          <button id="cancelBtn" class="btn-danger" disabled>⏹ 停止计算</button>
+          
+          <div class="examples">
+            <h3>示例算式</h3>
+            <div class="example-list">
+              <button class="example-btn" data-eq="SEND+MORE=MONEY">SEND + MORE = MONEY</button>
+              <button class="example-btn" data-eq="TWO+TWO=FOUR">TWO + TWO = FOUR</button>
+              <button class="example-btn" data-eq="A+B=CD">A + B = CD</button>
+              <button class="example-btn" data-eq="AB+CD=EF">AB + CD = EF</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card workers-section">
+          <h2>🖥️ 节点状态监控</h2>
+          <div id="workersList" class="workers-list">
+            <div class="empty-state">等待 Worker 节点连接...</div>
+          </div>
+          <div class="worker-stats">
+            <span>在线节点: <strong id="workerCount">0</strong></span>
+            <span>忙碌节点: <strong id="busyWorkerCount">0</strong></span>
+            <span>空闲节点: <strong id="idleWorkerCount">0</strong></span>
+          </div>
+        </section>
+      </div>
+
+      <div class="right-panel">
+        <section class="card status-section">
+          <h2>📊 任务状态</h2>
+          <div id="taskStatus" class="task-status">
+            <div class="empty-state">提交任务后显示计算状态</div>
+          </div>
+        </section>
+
+        <section class="card charts-section">
+          <h2>📈 实时监控图表</h2>
+          <div class="chart-tabs">
+            <button class="tab-btn active" data-tab="progress">进度与节点</button>
+            <button class="tab-btn" data-tab="prune">剪枝分析</button>
+            <button class="tab-btn" data-tab="subtasks">子任务分布</button>
+          </div>
+          <div id="chart" class="chart-container"></div>
+        </section>
+
+        <section class="card solutions-section">
+          <h2>✅ 求解结果</h2>
+          <div id="solutions" class="solutions-list">
+            <div class="empty-state">暂无结果</div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
