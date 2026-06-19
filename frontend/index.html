@@ -33,7 +33,17 @@
               <option value="2">二进制</option>
             </select>
           </div>
+          <div class="input-group">
+            <label for="strategy">剪枝策略</label>
+            <select id="strategy">
+              <option value="high_first">高位优先搜索</option>
+              <option value="carry_predict">低位进位预判</option>
+              <option value="frequency_heuristic">频率启发式</option>
+            </select>
+            <small id="strategyDesc">优先搜索高位字母，尽早约束进位关系</small>
+          </div>
           <button id="submitBtn" class="btn-primary">🚀 开始求解</button>
+          <button id="compareBtn" class="btn-compare">📊 策略对比</button>
           <button id="cancelBtn" class="btn-danger" disabled>⏹ 停止计算</button>
           
           <div class="examples">

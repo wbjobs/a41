@@ -2,7 +2,14 @@ const SERVER_URL = window.location.origin;
 let socket = null;
 let currentTaskId = null;
 let chart = null;
+let compareChart = null;
 let currentTab = 'progress';
+let completedTaskIds = [];
+let strategyDescs = {
+  high_first: '优先搜索高位字母，尽早约束进位关系',
+  carry_predict: '从低位列开始逐列验证，提前预判进位值',
+  frequency_heuristic: '按字母频率和位置权重排序搜索'
+};
 let chartData = {
   timestamps: [],
   nodesExplored: [],
@@ -50,6 +57,11 @@ function initSocket() {
 function initEventListeners() {
   document.getElementById('submitBtn').addEventListener('click', submitTask);
   document.getElementById('cancelBtn').addEventListener('click', cancelTask);
+  document.getElementById('compareBtn').addEventListener('click', runComparison);
+  
+  document.getElementById('strategy').addEventListener('change', (e) => {
+    document.getElementById('strategyDesc').textContent = strategyDescs[e.target.value] || '';
+  });
   
   document.querySelectorAll('.example-btn').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -114,6 +126,7 @@ function renderWorkers(workers) {
 async function submitTask() {
   const equation = document.getElementById('equation').value.trim();
   const base = parseInt(document.getElementById('base').value);
+  const strategy = document.getElementById('strategy').value;
   
   if (!equation) {
     alert('请输入算式');
@@ -139,14 +152,14 @@ async function submitTask() {
     const res = await fetch(`${SERVER_URL}/api/tasks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ equation, base })
+      body: JSON.stringify({ equation, base, strategy })
     });
     
     const data = await res.json();
     
     if (res.ok) {
       currentTaskId = data.taskId;
-      console.log('任务已提交:', data.taskId);
+      console.log('任务已提交:', data.taskId, '策略:', strategy);
     } else {
       alert('提交失败: ' + data.error);
       document.getElementById('submitBtn').disabled = false;
@@ -204,8 +217,9 @@ function handleTaskUpdate(data) {
     document.getElementById('submitBtn').disabled = false;
     document.getElementById('cancelBtn').disabled = true;
     
-    if (data.status === 'completed') {
-      console.log('任务完成，共找到', data.solutions?.length || 0, '个解');
+    if (data.status === 'completed' && data.taskId) {
+      completedTaskIds.push(data.taskId);
+      if (completedTaskIds.length > 10) completedTaskIds.shift();
     }
   }
 }
@@ -655,4 +669,274 @@ function formatNumber(num) {
     return (num / 1000).toFixed(1) + 'K';
   }
   return num.toString();
+}
+
+async function runComparison() {
+  const equation = document.getElementById('equation').value.trim();
+  const base = parseInt(document.getElementById('base').value);
+  
+  if (!equation) {
+    alert('请输入算式');
+    return;
+  }
+  
+  const strategies = ['high_first', 'carry_predict', 'frequency_heuristic'];
+  const taskIds = [];
+  
+  document.getElementById('compareBtn').disabled = true;
+  document.getElementById('compareBtn').textContent = '⏳ 对比计算中...';
+  
+  for (const strategy of strategies) {
+    try {
+      const res = await fetch(`${SERVER_URL}/api/tasks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ equation, base, strategy })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        taskIds.push({ taskId: data.taskId, strategy });
+        console.log(`对比任务提交: ${strategy}, ID: ${data.taskId}`);
+      }
+    } catch (err) {
+      console.error(`提交对比任务失败 (${strategy}):`, err);
+    }
+  }
+  
+  let allDone = false;
+  while (!allDone) {
+    await new Promise(r => setTimeout(r, 1000));
+    allDone = true;
+    
+    for (const { taskId } of taskIds) {
+      try {
+        const res = await fetch(`${SERVER_URL}/api/tasks/${taskId}`);
+        const data = await res.json();
+        if (data.status === 'running') {
+          allDone = false;
+        }
+      } catch (err) {
+        allDone = false;
+      }
+    }
+  }
+  
+  document.getElementById('compareBtn').disabled = false;
+  document.getElementById('compareBtn').textContent = '📊 策略对比';
+  
+  showComparisonReport(taskIds);
+}
+
+async function showComparisonReport(taskIds) {
+  const results = [];
+  
+  for (const { taskId, strategy } of taskIds) {
+    try {
+      const res = await fetch(`${SERVER_URL}/api/strategy-report/${taskId}`);
+      if (res.ok) {
+        const report = await res.json();
+        results.push({
+          strategy,
+          ...report.summary
+        });
+      }
+    } catch (err) {
+      console.error('获取报告失败:', err);
+    }
+  }
+  
+  if (results.length === 0) {
+    alert('对比报告生成失败，请稍后重试');
+    return;
+  }
+  
+  renderComparisonModal(results);
+}
+
+function renderComparisonModal(results) {
+  let existingModal = document.getElementById('compareModal');
+  if (existingModal) existingModal.remove();
+  
+  const strategyLabels = {
+    high_first: '高位优先',
+    carry_predict: '低位进位预判',
+    frequency_heuristic: '频率启发式'
+  };
+  
+  const modal = document.createElement('div');
+  modal.id = 'compareModal';
+  modal.style.cssText = `
+    position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+    background: rgba(0,0,0,0.6); z-index: 1000;
+    display: flex; align-items: center; justify-content: center;
+  `;
+  
+  const content = document.createElement('div');
+  content.style.cssText = `
+    background: white; border-radius: 20px; padding: 30px;
+    width: 90%; max-width: 900px; max-height: 85vh; overflow-y: auto;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+  `;
+  
+  content.innerHTML = `
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+      <h2 style="color: #2c3e50; margin: 0;">📊 剪枝策略对比报告</h2>
+      <button id="closeModal" style="background: none; border: none; font-size: 24px; cursor: pointer; color: #999;">✕</button>
+    </div>
+    
+    <div style="display: grid; grid-template-columns: repeat(${results.length}, 1fr); gap: 16px; margin-bottom: 24px;">
+      ${results.map(r => `
+        <div style="background: linear-gradient(135deg, #f5f7fa, #e4e8eb); padding: 16px; border-radius: 12px; text-align: center;">
+          <div style="font-size: 0.9em; color: #7f8c8d; margin-bottom: 8px;">${strategyLabels[r.strategy] || r.strategy}</div>
+          <div style="font-size: 1.8em; font-weight: 700; color: #667eea;">${r.pruneRate}%</div>
+          <div style="font-size: 0.8em; color: #999;">剪枝率</div>
+        </div>
+      `).join('')}
+    </div>
+    
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 24px;">
+      <thead>
+        <tr style="background: #f8f9fa;">
+          <th style="padding: 12px; text-align: left; border-bottom: 2px solid #eee;">指标</th>
+          ${results.map(r => `<th style="padding: 12px; text-align: center; border-bottom: 2px solid #eee;">${strategyLabels[r.strategy] || r.strategy}</th>`).join('')}
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td style="padding: 10px 12px; border-bottom: 1px solid #f0f0f0;">探索节点数</td>
+          ${results.map(r => `<td style="padding: 10px 12px; text-align: center; border-bottom: 1px solid #f0f0f0; font-weight: 600; color: #667eea;">${formatNumber(r.totalNodes)}</td>`).join('')}
+        </tr>
+        <tr>
+          <td style="padding: 10px 12px; border-bottom: 1px solid #f0f0f0;">剪枝分支数</td>
+          ${results.map(r => `<td style="padding: 10px 12px; text-align: center; border-bottom: 1px solid #f0f0f0; font-weight: 600; color: #f39c12;">${formatNumber(r.totalPruned)}</td>`).join('')}
+        </tr>
+        <tr>
+          <td style="padding: 10px 12px; border-bottom: 1px solid #f0f0f0;">剪枝率</td>
+          ${results.map(r => `<td style="padding: 10px 12px; text-align: center; border-bottom: 1px solid #f0f0f0; font-weight: 600; color: #27ae60;">${r.pruneRate}%</td>`).join('')}
+        </tr>
+        <tr>
+          <td style="padding: 10px 12px; border-bottom: 1px solid #f0f0f0;">总耗时</td>
+          ${results.map(r => `<td style="padding: 10px 12px; text-align: center; border-bottom: 1px solid #f0f0f0; font-weight: 600;">${(r.totalElapsed / 1000).toFixed(2)}s</td>`).join('')}
+        </tr>
+        <tr>
+          <td style="padding: 10px 12px; border-bottom: 1px solid #f0f0f0;">找到解数</td>
+          ${results.map(r => `<td style="padding: 10px 12px; text-align: center; border-bottom: 1px solid #f0f0f0; font-weight: 600; color: #27ae60;">${r.totalSolutions}</td>`).join('')}
+        </tr>
+        ${renderPruningReasonsRows(results)}
+      </tbody>
+    </table>
+    
+    <div id="compareChart" style="height: 350px; margin-top: 20px;"></div>
+  `;
+  
+  modal.appendChild(content);
+  document.body.appendChild(modal);
+  
+  document.getElementById('closeModal').addEventListener('click', () => {
+    modal.remove();
+  });
+  
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) modal.remove();
+  });
+  
+  setTimeout(() => {
+    renderComparisonChart(results, strategyLabels);
+  }, 100);
+}
+
+function renderPruningReasonsRows(results) {
+  const reasonLabels = {
+    usedDigit: '重复数字剪枝',
+    leadingZero: '前导零剪枝',
+    partialCheck: '部分验证剪枝',
+    carryPredict: '进位预判剪枝',
+    constraintProp: '约束传播剪枝'
+  };
+  
+  const allReasons = new Set();
+  for (const r of results) {
+    if (r.pruningReasons) {
+      for (const key of Object.keys(r.pruningReasons)) {
+        allReasons.add(key);
+      }
+    }
+  }
+  
+  let html = '';
+  for (const reason of allReasons) {
+    html += `<tr>
+      <td style="padding: 10px 12px; border-bottom: 1px solid #f0f0f0; color: #7f8c8d;">${reasonLabels[reason] || reason}</td>
+      ${results.map(r => `<td style="padding: 10px 12px; text-align: center; border-bottom: 1px solid #f0f0f0;">${formatNumber(r.pruningReasons?.[reason] || 0)}</td>`).join('')}
+    </tr>`;
+  }
+  
+  return html;
+}
+
+function renderComparisonChart(results, strategyLabels) {
+  const chartDom = document.getElementById('compareChart');
+  if (!chartDom) return;
+  
+  if (compareChart) {
+    compareChart.dispose();
+  }
+  compareChart = echarts.init(chartDom);
+  
+  const names = results.map(r => strategyLabels[r.strategy] || r.strategy);
+  
+  const option = {
+    title: {
+      text: '剪枝策略雷达对比',
+      left: 'center',
+      textStyle: { fontSize: 14, color: '#2c3e50' }
+    },
+    tooltip: {
+      trigger: 'item'
+    },
+    legend: {
+      data: names,
+      bottom: 0
+    },
+    radar: {
+      indicator: [
+        { name: '剪枝率', max: 100 },
+        { name: '速度', max: 100 },
+        { name: '解的完整性', max: 100 },
+        { name: '搜索效率', max: 100 },
+        { name: '约束利用', max: 100 }
+      ],
+      radius: '65%'
+    },
+    series: [{
+      type: 'radar',
+      data: results.map((r, i) => {
+        const maxNodes = Math.max(...results.map(x => x.totalNodes), 1);
+        const maxElapsed = Math.max(...results.map(x => x.totalElapsed), 1);
+        const maxSolutions = Math.max(...results.map(x => x.totalSolutions), 1);
+        const maxPruned = Math.max(...results.map(x => x.totalPruned), 1);
+        
+        const speedScore = maxElapsed > 0 ? Math.round((1 - r.totalElapsed / maxElapsed) * 80 + 20) : 50;
+        const completenessScore = maxSolutions > 0 ? Math.round(r.totalSolutions / maxSolutions * 100) : 50;
+        const efficiencyScore = r.totalNodes > 0 ? Math.round(Math.min((r.totalPruned / r.totalNodes) * 50, 100)) : 50;
+        
+        const constraintReasons = (r.pruningReasons?.carryPredict || 0) + (r.pruningReasons?.constraintProp || 0) + (r.pruningReasons?.partialCheck || 0);
+        const constraintScore = maxPruned > 0 ? Math.round(Math.min(constraintReasons / maxPruned * 100, 100)) : 30;
+        
+        return {
+          value: [
+            Math.round(r.pruneRate),
+            speedScore,
+            completenessScore,
+            efficiencyScore,
+            constraintScore
+          ],
+          name: names[i],
+          areaStyle: { opacity: 0.2 }
+        };
+      })
+    }]
+  };
+  
+  compareChart.setOption(option);
 }

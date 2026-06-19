@@ -24,6 +24,8 @@ const HEARTBEAT_INTERVAL = 3000;
 const workers = new Map();
 const tasks = new Map();
 const taskSubtasks = new Map();
+const strategyReports = new Map();
+const availableStrategies = new Map();
 
 function splitTask(equation, base, numShards) {
   const parts = equation.split('=');
@@ -93,6 +95,7 @@ function assignSubtaskToWorker(worker) {
       subtaskId: subtask.id,
       equation: task.equation,
       base: task.base,
+      strategy: task.strategy || 'high_first',
       startNum: subtask.startNum,
       endNum: subtask.endNum
     });
@@ -300,7 +303,7 @@ io.on('connection', (socket) => {
     });
     
     socket.on('task:complete', (data) => {
-      const { taskId, subtaskId, solutions, stats } = data;
+      const { taskId, subtaskId, strategy, solutions, stats } = data;
       const task = tasks.get(taskId);
       const subtasks = taskSubtasks.get(taskId) || [];
       const subtask = subtasks.find(s => s.id === subtaskId);
@@ -311,6 +314,7 @@ io.on('connection', (socket) => {
         subtask.stats = stats;
         subtask.endTime = Date.now();
         subtask.solutions = solutions;
+        subtask.strategy = strategy;
       }
       
       if (task) {
@@ -324,10 +328,28 @@ io.on('connection', (socket) => {
         worker.tasksCompleted = (worker.tasksCompleted || 0) + 1;
       }
       
-      console.log(`[Scheduler] 子任务完成: ${subtaskId}, 找到 ${solutions.length} 个解, Worker: ${worker?.name}`);
+      console.log(`[Scheduler] 子任务完成: ${subtaskId}, 策略: ${strategy}, 找到 ${solutions.length} 个解, Worker: ${worker?.name}`);
       
       updateTaskProgress(taskId);
       broadcastWorkerStatus();
+      
+      if (task && stats) {
+        const taskStrategy = task.strategy || 'high_first';
+        if (!strategyReports.has(taskId)) {
+          strategyReports.set(taskId, {
+            equation: task.equation,
+            base: task.base,
+            strategy: taskStrategy,
+            subtaskStats: []
+          });
+        }
+        const report = strategyReports.get(taskId);
+        report.subtaskStats.push({
+          subtaskId,
+          strategy,
+          stats
+        });
+      }
       
       setImmediate(() => {
         if (worker && worker.status === 'idle') {
@@ -374,6 +396,18 @@ io.on('connection', (socket) => {
       }
     });
     
+    socket.on('worker:strategies', (strategies) => {
+      const worker = workers.get(workerId);
+      if (worker) {
+        worker.strategies = strategies;
+        for (const s of strategies) {
+          if (!availableStrategies.has(s.name)) {
+            availableStrategies.set(s.name, s);
+          }
+        }
+      }
+    });
+    
     broadcastWorkerStatus();
     
     setImmediate(() => {
@@ -407,7 +441,7 @@ function broadcastWorkerStatus() {
 }
 
 app.post('/api/tasks', (req, res) => {
-  const { equation, base = 10, shards } = req.body;
+  const { equation, base = 10, shards, strategy = 'high_first' } = req.body;
   
   if (!equation || !equation.includes('=') || !equation.includes('+')) {
     return res.status(400).json({ error: '算式格式错误，应为 A+B=C 或 AB+CD=EF 形式' });
@@ -435,6 +469,7 @@ app.post('/api/tasks', (req, res) => {
     id: taskId,
     equation: equation,
     base: base,
+    strategy: strategy,
     status: 'running',
     solutions: [],
     startTime: Date.now(),
@@ -448,8 +483,8 @@ app.post('/api/tasks', (req, res) => {
   console.log(`[Scheduler] 创建任务: ${taskId}`);
   console.log(`  算式: ${equation}`);
   console.log(`  进制: ${base}`);
+  console.log(`  策略: ${strategy}`);
   console.log(`  分片数: ${subtasks.length} (${numWorkers} 个 Worker)`);
-  console.log(`  分片策略: 首字母分片 × ${SHARD_MULTIPLIER}`);
   
   assignTasksToIdleWorkers();
   broadcastWorkerStatus();
@@ -459,6 +494,7 @@ app.post('/api/tasks', (req, res) => {
     status: task.status,
     equation,
     base,
+    strategy,
     totalSubtasks: subtasks.length,
     numWorkers,
     startTime: task.startTime
@@ -575,6 +611,119 @@ app.get('/api/debug/load-balance', (req, res) => {
   }
   
   res.json(result);
+});
+
+app.get('/api/strategies', (req, res) => {
+  const strategyList = Array.from(availableStrategies.values());
+  
+  if (strategyList.length === 0) {
+    return res.json([
+      { name: 'high_first', label: '高位优先搜索', description: '优先搜索高位字母，尽早约束进位关系' },
+      { name: 'carry_predict', label: '低位进位预判', description: '从低位列开始逐列验证，提前预判进位值' },
+      { name: 'frequency_heuristic', label: '频率启发式', description: '按字母频率和位置权重排序搜索' }
+    ]);
+  }
+  
+  res.json(strategyList);
+});
+
+app.get('/api/strategy-report/:taskId', (req, res) => {
+  const taskId = req.params.taskId;
+  const report = strategyReports.get(taskId);
+  
+  if (!report) {
+    return res.status(404).json({ error: '报告不存在' });
+  }
+  
+  const subtaskStats = report.subtaskStats;
+  const totalNodes = subtaskStats.reduce((s, st) => s + (st.stats?.nodesExplored || 0), 0);
+  const totalPruned = subtaskStats.reduce((s, st) => s + (st.stats?.prunedBranches || 0), 0);
+  const totalElapsed = subtaskStats.reduce((s, st) => s + (st.stats?.elapsed || 0), 0);
+  const totalSolutions = subtaskStats.reduce((s, st) => s + (st.stats?.solutionsFound || 0), 0);
+  
+  const pruneRate = totalNodes + totalPruned > 0 
+    ? (totalPruned / (totalNodes + totalPruned) * 100).toFixed(1) 
+    : '0.0';
+  
+  const pruningReasons = {};
+  for (const st of subtaskStats) {
+    const reasons = st.stats?.pruningReasons || {};
+    for (const [key, val] of Object.entries(reasons)) {
+      pruningReasons[key] = (pruningReasons[key] || 0) + val;
+    }
+  }
+  
+  const pruningByDepth = {};
+  for (const st of subtaskStats) {
+    const byDepth = st.stats?.pruningByDepth || {};
+    for (const [depth, count] of Object.entries(byDepth)) {
+      pruningByDepth[depth] = (pruningByDepth[depth] || 0) + count;
+    }
+  }
+  
+  res.json({
+    taskId,
+    equation: report.equation,
+    base: report.base,
+    strategy: report.strategy,
+    summary: {
+      totalNodes,
+      totalPruned,
+      totalElapsed,
+      totalSolutions,
+      pruneRate: parseFloat(pruneRate),
+      pruningReasons,
+      pruningByDepth
+    },
+    subtaskStats
+  });
+});
+
+app.get('/api/strategy-compare', (req, res) => {
+  const taskIds = req.query.tasks?.split(',').filter(Boolean);
+  
+  if (!taskIds || taskIds.length < 2) {
+    return res.status(400).json({ error: '至少需要两个任务ID进行对比，用法: ?tasks=id1,id2' });
+  }
+  
+  const comparison = [];
+  
+  for (const tid of taskIds) {
+    const report = strategyReports.get(tid);
+    const task = tasks.get(tid);
+    
+    if (!report && !task) continue;
+    
+    const subtaskStats = report?.subtaskStats || [];
+    const totalNodes = subtaskStats.reduce((s, st) => s + (st.stats?.nodesExplored || 0), 0);
+    const totalPruned = subtaskStats.reduce((s, st) => s + (st.stats?.prunedBranches || 0), 0);
+    const totalElapsed = subtaskStats.reduce((s, st) => s + (st.stats?.elapsed || 0), 0);
+    const totalSolutions = subtaskStats.reduce((s, st) => s + (st.stats?.solutionsFound || 0), 0);
+    
+    const pruningReasons = {};
+    for (const st of subtaskStats) {
+      const reasons = st.stats?.pruningReasons || {};
+      for (const [key, val] of Object.entries(reasons)) {
+        pruningReasons[key] = (pruningReasons[key] || 0) + val;
+      }
+    }
+    
+    comparison.push({
+      taskId: tid,
+      strategy: task?.strategy || report?.strategy || 'unknown',
+      equation: task?.equation || report?.equation || '',
+      totalNodes,
+      totalPruned,
+      totalElapsed,
+      totalSolutions,
+      pruneRate: totalNodes + totalPruned > 0 
+        ? parseFloat((totalPruned / (totalNodes + totalPruned) * 100).toFixed(1))
+        : 0,
+      pruningReasons
+    });
+  }
+  
+  res.json(comparison);
 });
 
 const PORT = process.env.PORT || 3000;
